@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Red Hat deployment infrastructure (fork-only): build and publish the single
-# manylinux_2_28_x86_64 `aisim` wheel consumed by the ConfigIQ API service.
-# Reuses the repository's own `build-platform-wheel` composite action so the
-# deploy wheel is produced exactly like the validated platform wheels.
+# Red Hat deployment infrastructure (fork-only): build and publish the
+# manylinux_2_28 `aisim` wheels consumed by the ConfigIQ API service, one per
+# supported Linux architecture. Reuses the repository's own
+# `build-platform-wheel` composite action so the deploy wheels are produced
+# exactly like the validated platform wheels.
 name: Build and release API wheels
 
 on:
@@ -25,9 +26,26 @@ permissions:
 
 jobs:
   build:
-    name: Build manylinux_2_28_x86_64 wheel
-    runs-on: ubuntu-24.04
+    name: Build manylinux_2_28_${{ matrix.arch }} wheel
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GitHub-hosted arm64 runners build the aarch64 wheel natively, so no
+          # QEMU emulation is needed. Keep the parameters identical to
+          # validate-platform-wheels.yml, which already builds both platforms.
+          - arch: x86_64
+            runner: ubuntu-24.04
+            python_architecture: x64
+            platform: linux/amd64
+            wheel_base: quay.io/pypa/manylinux_2_28_x86_64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            python_architecture: arm64
+            platform: linux/arm64
+            wheel_base: quay.io/pypa/manylinux_2_28_aarch64
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -38,31 +56,41 @@ jobs:
         uses: ./.github/actions/build-platform-wheel
         with:
           build_method: docker
-          python_architecture: x64
-          platform: linux/amd64
-          wheel_base: quay.io/pypa/manylinux_2_28_x86_64
+          python_architecture: ${{ matrix.python_architecture }}
+          platform: ${{ matrix.platform }}
+          wheel_base: ${{ matrix.wheel_base }}
       - name: List built wheels
         run: ls -lh wheelhouse/
       - name: Upload wheel as artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: wheels-manylinux-x86_64
+          name: wheels-manylinux-${{ matrix.arch }}
           path: wheelhouse/*.whl
           retention-days: 90
 
   release:
-    name: Publish wheel to GitHub Release
+    name: Publish wheels to GitHub Release
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - name: Download wheel artifact
+      - name: Download wheel artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: wheels-manylinux-x86_64
+          pattern: wheels-manylinux-*
+          merge-multiple: true
           path: wheelhouse/
       - name: Determine version and tag
         id: version
         run: |
+          set -euo pipefail
+          # Both architecture legs have to land before a release is published;
+          # a missing wheel would otherwise ship an incomplete release.
+          for arch in x86_64 aarch64; do
+            if ! compgen -G "wheelhouse/aisim-*-manylinux_2_28_${arch}.whl" > /dev/null; then
+              echo "::error::No manylinux_2_28_${arch} wheel was downloaded"
+              exit 1
+            fi
+          done
           # The published distribution is `aisim`; the import packages keep the
           # historical `aisimulate` names. Fail rather than tag a release with
           # an empty version if the wheel name changes again.
@@ -81,10 +109,14 @@ jobs:
           tag="${{ steps.version.outputs.tag }}"
           gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
           gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${tag}" -X DELETE 2>/dev/null || true
+          # Pin the tag to the commit the wheels were built from. Without
+          # --target GitHub tags the default branch, so the tag name and the
+          # tagged commit disagree and the release cannot be traced back.
           gh release create "$tag" \
             --repo "$GITHUB_REPOSITORY" \
+            --target "${GITHUB_SHA}" \
             --title "API wheels v${{ steps.version.outputs.version }} (${GITHUB_SHA:0:8})" \
-            --notes "Auto-built manylinux_2_28_x86_64 aisim wheel from the deploy/api branch.
+            --notes "Auto-built manylinux_2_28 x86_64 and aarch64 aisim wheels from the deploy/api branch.
 
           Commit: ${GITHUB_SHA}
           Branch: deploy/api
@@ -103,8 +135,9 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/deploy-api-latest" -X DELETE 2>/dev/null || true
           gh release create deploy-api-latest \
             --repo "$GITHUB_REPOSITORY" \
+            --target "${GITHUB_SHA}" \
             --title "API wheels (latest)" \
-            --notes "Latest manylinux_2_28_x86_64 aisim wheel from the deploy/api branch.
+            --notes "Latest manylinux_2_28 x86_64 and aarch64 aisim wheels from the deploy/api branch.
 
           Built from: ${{ steps.version.outputs.tag }}
           Commit: ${GITHUB_SHA}" \
